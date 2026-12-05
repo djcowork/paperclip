@@ -1,0 +1,103 @@
+name: pr-agent
+
+# AI PR reviewer. Runs the open-source PR-Agent CLI on a self-hosted runner,
+# pointed at the DJCowork gateway (codearts) on a billed key. Every review is
+# one metered gateway request, so the gateway ledger is the spend record.
+# No GitHub paid plan, no marketplace action download (the runner's GitHub link
+# is throttled).
+#
+# Setup: add the gateway key as the repository secret PR_AGENT_OPENAI_KEY (use
+# a dedicated billing key, not the personal desktop key). The secret is
+# repo-scoped, so fork PRs never receive it. Until it exists (or while it is
+# rejected upstream) the job skips with a notice instead of failing every PR.
+#
+# Do not point this at wbapi.bzzb.cn: that relay reuses personal upstream
+# quotas and its pool empties out of nowhere.
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  # Separate event types: a comment on the PR (bots like the Codex connector
+  # post them on every PR) must not cancel the pull_request review run, and a
+  # skipped non-/review comment run must not hold the same slot.
+  group: pr-agent-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >-
+      github.event_name == 'pull_request'
+      || (github.event_name == 'issue_comment'
+          && github.event.issue.pull_request
+          && contains(github.event.comment.body, '/review'))
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 20
+    steps:
+      - name: Check model key
+        id: key
+        env:
+          OPENAI_KEY: ${{ secrets.PR_AGENT_OPENAI_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${OPENAI_KEY}" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice title=pr-agent skipped::PR_AGENT_OPENAI_KEY is not set; add a billed gateway key as a repository secret to enable AI review."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Ensure PR-Agent
+        if: steps.key.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          VENV=/var/cache/djcowork-ci/pr-agent-venv
+          # Pin the CLI version; an unpinned upgrade can change the settings
+          # mapping or the review schema without any change here.
+          PIP_SPEC='pr-agent[github]==0.51.0'
+          if [ ! -x "$VENV/bin/pr-agent" ]; then
+            python3 -m venv "$VENV"
+          fi
+          # Compare the whole spec, not just the version: the venv may predate
+          # an interpreter upgrade, and a stale one keeps the old version.
+          if ! "$VENV/bin/pip" show pr-agent 2>/dev/null | grep -q '^Version: 0\.51\.0$'; then
+            "$VENV/bin/pip" install -q -i https://pypi.tuna.tsinghua.edu.cn/simple "$PIP_SPEC"
+          fi
+          if ! "$VENV/bin/python" -c 'import github' 2>/dev/null; then
+            "$VENV/bin/pip" install -q -i https://pypi.tuna.tsinghua.edu.cn/simple "$PIP_SPEC"
+          fi
+      - name: Review PR
+        if: steps.key.outputs.skip == 'false'
+        env:
+          # PR-Agent reads dynaconf settings from nested env vars; the flat
+          # OPENAI_KEY/GITHUB_TOKEN names used by its GitHub Action do not map
+          # when the CLI runs directly.
+          OPENAI__KEY: ${{ secrets.PR_AGENT_OPENAI_KEY }}
+          OPENAI__API_BASE: https://codearts.bzzb.cn/v1
+          GITHUB__USER_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url || github.event.issue.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/pr_agent_review.json"
+          rc=0
+          /var/cache/djcowork-ci/pr-agent-venv/bin/pr-agent --json-output "$OUT" --pr_url "$PR_URL" review || rc=$?
+          # rc 0 means the AI review posted; anything else leaves the PR unmerged.
+          if [ "$rc" -eq 0 ] && [ -n "${PR_NUMBER}" ]; then
+            gh pr merge "${PR_NUMBER}" --repo "$GITHUB_REPOSITORY" --auto --squash \
+              || echo "::warning::auto-merge not armed (repo setting or target branch)"
+          fi
+          # Fail here when PR-Agent exits non-zero or writes no review: a dead key
+          # or an upstream rejection must show as red instead of a green run
+          # that posted nothing.
+          if [ "$rc" -ne 0 ] || [ ! -s "$OUT" ]; then
+            echo "::error title=pr-agent produced no review::PR-Agent exited $rc without a review file; check the gateway key and its ledger."
+            exit 1
+          fi
