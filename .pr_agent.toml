@@ -1,0 +1,42 @@
+# PR-Agent configuration shared by every djcowork repository.
+# Model traffic goes through the DJCowork gateway (codearts) on metered billing;
+# the key is the PR_AGENT_OPENAI_KEY repository secret. The wbapi.bzzb.cn pool
+# is a personal-quota relay and must not be used here.
+
+[config]
+model = "openai/deepseek-v4.1-flash-1017"
+fallback_models = ["openai/deepseek-v4.1-flash"]
+max_output_tokens = 8192
+custom_model_max_tokens = 32000
+response_language = "zh-CN"
+enable_large_pr_chunking = true
+max_number_of_calls = 6
+repo_context_files = ["AGENTS.md", "CLAUDE.md"]
+
+[openai]
+api_base = "https://codearts.bzzb.cn/v1"
+
+[pr_reviewer]
+require_security_review = true
+require_tests_review = true
+require_estimate_effort_to_review = true
+require_risk_assessment = true
+require_merge_recommendation = true
+require_failure_modes = true
+require_priority_files = true
+require_todo_scan = true
+enable_risk_checks = true
+inline_key_issues = true
+persistent_finding_state = true
+persistent_comment = true
+enable_review_labels_security = true
+enable_review_labels_effort = true
+enable_review_coverage_footer = true
+final_update_message = true
+num_max_findings = 8
+extra_instructions = """以对抗审查的方式找问题：正确性、并发/竞态、权限与租户隔离、数据一致性与迁移、错误处理与失败关闭、测试缺口。只报有具体代码证据的问题，并指出文件与行；不要报纯风格意见。
+输出必须是严格合法的 YAML，并符合 PR-Agent v0.51.0 的 PRReview schema。顶层必须包含非空 review 映射；review 必须显式提供 key_issues_to_review（列表；无问题时写 []）、relevant_tests（仅写 Yes 或 No）、security_concerns（字符串；无问题时写 No）、estimated_effort_to_review（1至5的整数）、merge_recommendation（no_concerns_found / needs_review / changes_required）。其余 schema 字段保持正确类型。多行字符串用正确缩进的 | 块标量，禁止把列表/整数/布尔值写成字符串；不要输出 YAML 以外的任何文字。"""
+
+[pr_code_suggestions]
+committable_code_suggestions = true
+persistent_comment = true
